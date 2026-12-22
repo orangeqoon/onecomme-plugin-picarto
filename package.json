@@ -1,6 +1,6 @@
 {
   "name": "onecomme-plugin-picarto",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Picarto.tv live comment synchronization plugin for OneComme",
   "main": "plugin.js",
   "scripts": {
