@@ -16,6 +16,9 @@ let currentChannel = null;
 let currentToken = null;
 let failedBotToken = null;
 let usingReadOnlyFallback = false;
+let anonymousJwtBlocked = false;
+let nextRetryAt = 0;
+const JWT_RETRY_BACKOFF_MS = 60 * 1000;
 let pingTimer = null;
 let reconnectTimer = null;
 let seq = 0;
@@ -363,10 +366,18 @@ async function startPicarto(serviceId, channel, token) {
   currentServiceId = serviceId;
   currentChannel = channel;
   currentToken = token;
+  if (typeof token === 'string' && token.trim() && token.trim() !== failedBotToken) {
+    anonymousJwtBlocked = false;
+  }
   const trimmedToken = typeof token === 'string' ? token.trim() : '';
   const shouldUseBot = Boolean(trimmedToken && trimmedToken !== failedBotToken);
   const effectiveToken = shouldUseBot ? trimmedToken : '';
   usingReadOnlyFallback = Boolean(trimmedToken && !shouldUseBot);
+  if (!effectiveToken && anonymousJwtBlocked && Date.now() < nextRetryAt) {
+    connectionStatus.state = 'error';
+    connectionStatus.error = 'JWT_TOKEN required';
+    return;
+  }
 
   connectionStatus.state = 'checking';
   connectionStatus.channel = channel;
@@ -437,6 +448,11 @@ async function startPicarto(serviceId, channel, token) {
         log('認証エラー: トークンが無効または未設定です。https://oauth.picarto.tv/chat/bot でトークンを発行して設定してください。');
         if (effectiveToken) {
           failedBotToken = trimmedToken || null;
+          nextRetryAt = 0;
+          try { socketHandle.close(); } catch (_) {}
+        } else {
+          anonymousJwtBlocked = true;
+          nextRetryAt = Date.now() + JWT_RETRY_BACKOFF_MS;
           try { socketHandle.close(); } catch (_) {}
         }
         connectionStatus.state = 'error';
@@ -476,7 +492,7 @@ function extractChannel(url) {
 const plugin = {
   name: 'Picarto (ピカルト) コメント連携',
   uid: 'dev.orangeqoon.picarto',
-  version: '1.0.1',
+  version: '1.0.2',
   author: 'orangeqoon',
   url: 'https://github.com/orangeqoon/onecomme-plugin-picarto',
   permissions: ['comments', 'services'],
@@ -484,7 +500,7 @@ const plugin = {
 
   init(ctx) {
     pluginDir = (ctx && ctx.dir) || __dirname;
-    log('Picartoプラグイン起動（v1.0.1）');
+    log('Picartoプラグイン起動（v1.0.2）');
 
     this.timer = setInterval(async () => {
       try {
@@ -524,8 +540,11 @@ const plugin = {
         }
         if (!channel) return;
 
-        // 枠IDやチャンネルが切り替わった場合、または未接続の場合に接続開始
+        // 枠IDやチャンネルが切り替わった場合、または未接続の場合に接続開始（JWT拒否バックオフ中は待機）
         if (currentChannel !== channel || currentServiceId !== picartoService.id || !activeSocket) {
+          if (currentChannel === channel && currentServiceId === picartoService.id && !activeSocket && anonymousJwtBlocked && Date.now() < nextRetryAt) {
+            return;
+          }
           log('Picarto枠検知: ' + picartoService.name + ' (チャンネル: ' + channel + ') -> 接続処理開始');
           startPicarto(picartoService.id, channel, cfg.token || '');
         }
@@ -562,7 +581,11 @@ const plugin = {
       if (typeof data.channel === 'string') cfg.channel = data.channel.trim();
       if (typeof data.token === 'string') {
         const nextToken = data.token.trim();
-        if (nextToken !== failedBotToken) failedBotToken = null;
+        if (nextToken !== failedBotToken) {
+          failedBotToken = null;
+          anonymousJwtBlocked = false;
+          nextRetryAt = 0;
+        }
         cfg.token = nextToken;
       }
       saveConfig(pluginDir, cfg);
